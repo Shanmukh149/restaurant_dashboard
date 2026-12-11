@@ -1,50 +1,143 @@
-import streamlit as st
-import pandas as pd
+from pathlib import Path
 
-st.set_page_config(
-    page_title="My Power BI Dashboard",
-    layout="wide"
+import pandas as pd
+import plotly.express as px
+import streamlit as st
+
+st.set_page_config(page_title="Food Delivery Dashboard", layout="wide")
+DATA = Path(__file__).parent
+
+
+@st.cache_data
+def load_data():
+    orders = pd.read_csv(DATA / "orders.csv", parse_dates=["order_date"])
+    restaurants = pd.read_csv(DATA / "restaurants.csv")
+    df = orders.merge(restaurants, on="restaurant_id", how="left")
+    # Same formula as the Power BI "Revenue" measure
+    df["revenue"] = df["order_value"] - df["discount"] + df["delivery_fee"]
+    df["month"] = df["order_date"].dt.strftime("%Y-%m")
+    return df
+
+
+df = load_data()
+
+# ---------- Sidebar ----------
+st.sidebar.title("Food Delivery")
+page = st.sidebar.radio(
+    "Page",
+    ["Delivery Overview", "Restaurant & Cuisine", "Delivery & Location"],
 )
 
-st.title("📊 My Interactive Dashboard")
+st.sidebar.header("Filters (empty = all)")
+f = df
+for label, col in [
+    ("Cuisine", "cuisine"),
+    ("Restaurant", "restaurant_id"),
+    ("Status", "status"),
+    ("Zone", "zone"),
+]:
+    picked = st.sidebar.multiselect(label, sorted(df[col].unique()))
+    if picked:
+        f = f[f[col].isin(picked)]
 
-# Load dataset
-df = pd.read_csv("dataset.csv")
+st.title(page)
+if f.empty:
+    st.warning("No orders match these filters.")
+    st.stop()
 
-# Show dataset
-st.subheader("Dataset Overview")
 
-col1, col2, col3 = st.columns(3)
+# ---------- Helpers ----------
+def num(value, fmt):
+    return "–" if pd.isna(value) else fmt.format(value)
 
-col1.metric("Total Records", len(df))
-col2.metric("Total Columns", len(df.columns))
-col3.metric("Missing Values", int(df.isnull().sum().sum()))
 
-# Filters
-st.sidebar.header("Dashboard Filters")
+def kpis(items):
+    for column, (label, value) in zip(st.columns(len(items)), items):
+        column.metric(label, value)
 
-for column in df.select_dtypes(include="object").columns[:3]:
-    options = ["All"] + sorted(df[column].dropna().astype(str).unique().tolist())
-    selected = st.sidebar.selectbox(column, options)
 
-    if selected != "All":
-        df = df[df[column].astype(str) == selected]
+def show(fig, where=st):
+    where.plotly_chart(fig, width="stretch")
 
-# Data table
-st.subheader("Filtered Data")
-st.dataframe(df, use_container_width=True)
 
-# Charts
-numeric_columns = df.select_dtypes(include="number").columns
+total = f["order_id"].nunique()
+revenue = f["revenue"].sum()
+rating = num(f["delivery_rating"].mean(), "{:.2f}")
+delivery = num(f["delivery_time_min"].mean(), "{:.1f} min")
 
-if len(numeric_columns) > 0:
-    st.subheader("Data Visualization")
+# ---------- Page 1 ----------
+if page == "Delivery Overview":
+    kpis([
+        ("Total Orders", f"{total:,}"),
+        ("Avg Delivery Time", delivery),
+        ("Revenue", f"₹{revenue:,.0f}"),
+        ("Avg Rating", rating),
+    ])
 
-    selected_column = st.selectbox(
-        "Select a metric",
-        numeric_columns
+    monthly = f.groupby("month", as_index=False).agg(
+        Orders=("order_id", "nunique"), Revenue=("revenue", "sum")
     )
+    fig = px.bar(monthly, x="month", y="Orders", title="Monthly Orders and Revenue")
+    fig.add_scatter(x=monthly["month"], y=monthly["Revenue"], name="Revenue", yaxis="y2")
+    fig.update_layout(
+        xaxis_type="category",
+        yaxis2=dict(title="Revenue (₹)", overlaying="y", side="right", rangemode="tozero"),
+        legend=dict(orientation="h"),
+    )
+    show(fig)
 
-    st.bar_chart(df[selected_column])
+    left, right = st.columns(2)
+    cuisine = f.groupby("cuisine", as_index=False)["order_id"].nunique()
+    show(px.bar(cuisine.sort_values("order_id"), x="order_id", y="cuisine",
+                title="Orders by Cuisine", labels={"order_id": "Orders"}), left)
+    show(px.pie(f, names="status", hole=0.5, title="Order Status"), right)
+
+# ---------- Page 2 ----------
+elif page == "Restaurant & Cuisine":
+    kpis([
+        ("Total Orders", f"{total:,}"),
+        ("Avg Order Value", f"₹{revenue / total:,.2f}"),
+        ("Revenue", f"₹{revenue:,.0f}"),
+        ("Avg Rating", rating),
+    ])
+
+    rest = f.groupby("restaurant_id", as_index=False).agg(
+        Orders=("order_id", "nunique"), Revenue=("revenue", "sum")
+    )
+    left, right = st.columns(2)
+    show(px.bar(rest.nlargest(10, "Orders").sort_values("Orders"),
+                x="Orders", y="restaurant_id", title="Top 10 Restaurants by Orders"), left)
+    show(px.pie(f, names="cuisine", hole=0.5, title="Orders by Cuisine"), right)
+    show(px.bar(rest.nlargest(10, "Revenue"), x="restaurant_id", y="Revenue",
+                title="Top 10 Restaurants by Revenue"))
+
+# ---------- Page 3 ----------
 else:
-    st.info("No numeric columns available for charts.")
+    cancel_rate = (f["status"] == "Cancelled").mean()
+    kpis([
+        ("Avg Delivery Time", delivery),
+        ("Cancellation Rate", f"{cancel_rate:.2%}"),
+        ("Avg Distance", f"{f['distance_km'].mean():.2f} km"),
+        ("Avg Rating", rating),
+    ])
+
+    rest = f.groupby(["restaurant_id", "zone", "lat", "lon"], as_index=False).agg(
+        orders=("order_id", "nunique"),
+        delivery_time=("delivery_time_min", "mean"),
+        rating=("delivery_rating", "mean"),
+    )
+    fig = px.scatter_map(
+        rest, lat="lat", lon="lon", size="orders", color="zone",
+        hover_name="restaurant_id", zoom=10, height=550,
+        map_style="open-street-map", title="Restaurant Locations (size = orders)",
+    )
+    show(fig)
+
+    left, right = st.columns(2)
+    zone = f.groupby("zone", as_index=False)["delivery_time_min"].mean().dropna()
+    show(px.bar(zone.sort_values("delivery_time_min"), x="delivery_time_min", y="zone",
+                title="Avg Delivery Time by Zone",
+                labels={"delivery_time_min": "Minutes"}), left)
+    show(px.scatter(rest.dropna(), x="delivery_time", y="rating", color="zone",
+                    hover_name="restaurant_id", title="Delivery Time vs Rating",
+                    labels={"delivery_time": "Avg minutes", "rating": "Avg rating"}), right)
